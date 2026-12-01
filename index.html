@@ -674,13 +674,96 @@ function loadRapports(callback) {
     .then(function(snap) {
       var list = [];
       snap.forEach(function(doc) { list.push(doc.data()); });
+      list = mergeWithLocal(list);
       saveRapports(list);
       if (callback) callback(list);
     })
     .catch(function(err) { console.log("Firestore offline:", err); });
 }
+// ── SYNCHRONISATION : état, alertes, plans légers ───────────────────────
+var SYNC = {unsynced: {}, uploads: 0, errs: {}, ver: {}, dirty: false};
+var PLAN_SYNC = {};
+try { (JSON.parse(localStorage.getItem("hp_unsynced") || "[]")).forEach(function(id) { SYNC.unsynced[id] = true; }); } catch(e) {}
+function persistUnsynced() { try { localStorage.setItem("hp_unsynced", JSON.stringify(Object.keys(SYNC.unsynced))); } catch(e) {} }
+function markUnsynced(id, flag) { if (flag) SYNC.unsynced[id] = true; else delete SYNC.unsynced[id]; persistUnsynced(); refreshSyncUI(); }
+function hasPendingSync() { return SYNC.dirty || SYNC.uploads > 0 || Object.keys(SYNC.unsynced).length > 0; }
+function syncWarnEl() {
+  var el = document.getElementById("syncWarn"); if (el) return el;
+  el = document.createElement("div"); el.id = "syncWarn";
+  el.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:9998;background:#C0392B;color:#fff;padding:10px 14px;font-size:12px;font-weight:700;display:none;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 -2px 8px rgba(0,0,0,.25)";
+  el.innerHTML = "<span id='syncWarnTxt'></span><button onclick='retryUnsynced()' style='background:#fff;color:#C0392B;border:none;border-radius:5px;padding:6px 12px;font-weight:700;font-size:12px;cursor:pointer;flex-shrink:0'>R\u00e9essayer</button>";
+  document.body.appendChild(el); return el;
+}
+function refreshSyncUI() {
+  var badge = document.getElementById("syncBadge"), keys = Object.keys(SYNC.errs), n = Object.keys(SYNC.unsynced).length;
+  var w = document.body ? syncWarnEl() : null;
+  if (keys.length) {
+    if (w) { document.getElementById("syncWarnTxt").textContent = "\u26a0 " + SYNC.errs[keys[0]] + " \u2014 vos modifications restent enregistr\u00e9es sur cet appareil."; w.style.display = "flex"; }
+    if (badge) { badge.textContent = "\u26a0 Non sauvegard\u00e9"; badge.style.background = "#fdecea"; badge.style.color = "#C0392B"; }
+  } else {
+    if (w) w.style.display = "none";
+    if (badge) { badge.textContent = (SYNC.uploads > 0 || n > 0) ? "\u23f3 Envoi\u2026" : "\u2713 Sync"; badge.style.background = ""; badge.style.color = ""; }
+  }
+}
+function sigOf(str) { var h = 5381, n = str.length; for (var i = 0; i < n; i++) { h = ((h << 5) + h + str.charCodeAt(i)) | 0; } return n + ":" + h; }
+function mergeWithLocal(serverList) {
+  // La version du serveur ne remplace jamais une version locale plus r\u00e9cente qui n'a pas encore pu \u00eatre envoy\u00e9e
+  var local = loadRapportsSync(), byId = {}, out = [];
+  serverList.forEach(function(r) { byId[r.id] = r; out.push(r); });
+  Object.keys(SYNC.unsynced).forEach(function(id) {
+    var l = local.find(function(r) { return r.id === id; }); if (!l) return;
+    var s = byId[id];
+    if (!s) out.push(l);
+    else if ((l.upd || 0) >= (s.upd || 0)) { out[out.indexOf(s)] = l; }
+  });
+  return out;
+}
+function retryUnsynced() {
+  var local = loadRapportsSync();
+  Object.keys(SYNC.unsynced).forEach(function(id) {
+    if (id === curId) return;
+    var l = local.find(function(r) { return r.id === id; });
+    if (l) saveRapportFS(l); else markUnsynced(id, false);
+  });
+  if (curId) doSave();
+}
+function lightPlans(rap) {
+  // Les plans (images lourdes) partent sur Cloudinary ; le rapport ne garde que leur adresse
+  var out = [];
+  (rap.plans || []).forEach(function(p) {
+    var src = p.src || "", url = p.url || "";
+    if (src.indexOf("http") === 0) { out.push({id: p.id, title: p.title, url: src}); return; }
+    if (!src) { if (url) out.push({id: p.id, title: p.title, url: url}); return; }
+    var sig = sigOf(src), st = PLAN_SYNC[p.id];
+    if (st && st.sig === sig && st.url) { out.push({id: p.id, title: p.title, url: st.url}); return; }
+    if (st && st.url) out.push({id: p.id, title: p.title, url: st.url});     // en attendant la nouvelle version, on garde l'ancienne
+    startPlanUpload(rap, p, src, sig);
+  });
+  return out;
+}
+function startPlanUpload(rap, p, src, sig) {
+  var st = PLAN_SYNC[p.id] = PLAN_SYNC[p.id] || {};
+  if (st.uploadingSig === sig) return;
+  st.uploadingSig = sig; SYNC.uploads++; refreshSyncUI();
+  uploadPhotoCloudinary(rap.id, "plan_" + p.id, 0, src, function(err, url) {
+    SYNC.uploads--; st.uploadingSig = null;
+    if (!err && url) {
+      st.sig = sig; st.url = url; delete SYNC.errs["plan_" + p.id];
+      if (curId === rap.id) { doSave(); }
+      else {                                   // rapport referm\u00e9 entre-temps : on met \u00e0 jour sa copie locale
+        var lst = loadRapportsSync(), l = lst.find(function(r) { return r.id === rap.id; });
+        if (l) { l.plans = (l.plans || []).filter(function(x) { return x.id !== p.id; }).concat([{id: p.id, title: p.title, url: url}]); saveRapportFS(l); }
+      }
+    } else { SYNC.errs["plan_" + p.id] = "Plan non envoy\u00e9 (r\u00e9seau), nouvel essai \u00e0 la prochaine sauvegarde"; }
+    refreshSyncUI();
+  });
+}
+window.addEventListener("beforeunload", function(e) { if (hasPendingSync()) { e.preventDefault(); e.returnValue = ""; return ""; } });
+document.addEventListener("visibilitychange", function() { if (document.hidden && curId) { clearTimeout(svTimer); doSave(); } });
+window.addEventListener("online", function() { retryUnsynced(); });
+
 function saveRapportFS(rap) {
-  // Garder les URLs Cloudinary dans Firestore (légères) mais pas le base64
+  // Photos : on ne garde que les URLs Cloudinary (légères)
   var photosUrls = {};
   Object.keys(rap.photos || {}).forEach(function(zone) {
     photosUrls[zone] = (rap.photos[zone] || []).map(function(p) {
@@ -694,16 +777,32 @@ function saveRapportFS(rap) {
     }).filter(function(p) { return p.src || p.url; });
   });
   var s = Object.assign({}, rap, {photos: photosUrls});
+  if (rap.plans !== undefined) s.plans = lightPlans(rap);
+  s = JSON.parse(JSON.stringify(s));          // retire les valeurs "undefined", refusées par Firestore
   var list = loadRapportsSync();
   var i = list.findIndex(function(r) { return r.id === rap.id; });
   if (i >= 0) list[i] = s; else list.push(s);
   saveRapports(list);
-  db.collection(COLLECTION).doc(rap.id).set(s)
-    .catch(function(err) { console.log("FS err:", err); });
+  var id = rap.id;
+  SYNC.ver[id] = (SYNC.ver[id] || 0) + 1; var myVer = SYNC.ver[id];
+  markUnsynced(id, true);
+  var size = JSON.stringify(s).length;
+  if (size > 950000) { SYNC.errs[id] = "Rapport trop volumineux (" + Math.round(size / 1024) + " Ko) : exportez-le en JSON"; refreshSyncUI(); return; }
+  try {
+    db.collection(COLLECTION).doc(id).set(s).then(function() {
+      delete SYNC.errs[id];
+      if (SYNC.ver[id] === myVer) markUnsynced(id, false); else refreshSyncUI();
+    }).catch(function(err) {
+      console.log("FS err:", err);
+      SYNC.errs[id] = "Rapport non synchronisé" + (err && err.code ? " (" + err.code + ")" : "");
+      refreshSyncUI();
+    });
+  } catch (e) { console.log("FS err:", e); SYNC.errs[id] = "Rapport non synchronisé"; refreshSyncUI(); }
 }
 function deleteRapportFS(id, cb) {
   var list = loadRapportsSync().filter(function(r) { return r.id !== id; });
   saveRapports(list);
+  delete SYNC.unsynced[id]; delete SYNC.errs[id]; persistUnsynced(); refreshSyncUI();
   db.collection(COLLECTION).doc(id).delete()
     .then(function() { if (cb) cb(); })
     .catch(function() { if (cb) cb(); });
@@ -713,6 +812,7 @@ function ecouterRapports() {
     .onSnapshot(function(snap) {
       var list = [];
       snap.forEach(function(doc) { list.push(doc.data()); });
+      list = mergeWithLocal(list);
       saveRapports(list);
       // Rafraîchir la liste seulement si on est sur l'accueil
       var home = document.getElementById("scrHome");
@@ -731,8 +831,7 @@ function ecouterRapports() {
           });
         }
       }
-      var badge = document.getElementById("syncBadge");
-      if (badge) badge.textContent = "✓ Sync";
+      refreshSyncUI();
     }, function(err) { console.log("Snapshot err:", err); });
 }
 function uploadPhotoCloudinary(rapportId, zone, idx, base64src, callback) {
@@ -831,6 +930,7 @@ function savePhotosToFS(rapportId) {
   renderRapportList(loadRapportsSync());
   loadRapports(function(list) { renderRapportList(list); });
   ecouterRapports();
+  setTimeout(retryUnsynced, 4000);
   setNavHome();
 })();
 
@@ -902,6 +1002,7 @@ function setNavHome() {
   document.getElementById("pf").style.width = "0%";
   document.getElementById("scrHome").classList.add("on");
   document.getElementById("scrRapport").classList.remove("on");
+  refreshSyncUI();
 }
 function setNavRap(nom, type) {
   document.getElementById("navTitle").innerHTML = (nom||"Rapport") + "<small>" + (type||"") + "</small>";
@@ -1220,9 +1321,10 @@ function collectForm() {
     upd: Date.now()
   };
 }
-function as() { clearTimeout(svTimer); svTimer = setTimeout(doSave, 900); }
+function as() { SYNC.dirty = true; clearTimeout(svTimer); svTimer = setTimeout(doSave, 900); }
 function doSave() {
   if (!curId) return;
+  SYNC.dirty = false;
   var d = collectForm();
   saveRapportFS(d);
   for (var n = 0; n <= 6; n++) {
@@ -2236,19 +2338,27 @@ function initCanvas(id) {
   if (!canvas) return;
   var ctx = canvas.getContext("2d");
   var img = new Image();
+  var srcUrl = plan.annotatedSrc || plan.imgSrc || "";
+  if (srcUrl.indexOf("http") === 0) img.crossOrigin = "anonymous";
   img.onload = function() {
     var maxW = Math.min(840, (canvas.parentElement.parentElement.clientWidth || 800) - 24);
     var scale = Math.min(1, maxW / img.width);
     canvas.width = img.width * scale;
     canvas.height = img.height * scale;
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    if (!plan.annotatedSrc) plan.annotatedSrc = canvas.toDataURL();
-    if (!plan._history || !plan._history.length) plan._history = [canvas.toDataURL()];
+    var ok = true;
+    try {
+      if (!plan.annotatedSrc) plan.annotatedSrc = canvas.toDataURL();
+      if (!plan._history || !plan._history.length) plan._history = [canvas.toDataURL()];
+    } catch (e) { ok = false; }
     attachCanvasEvents(canvas, plan);
-    // Restaurer les textes déplaçables
+    // Restaurer les textes dépla\u00e7ables
     restoreTexts(id);
+    plan._ready = ok;                       // tant que le plan n'est pas dessiné, on ne l'exporte pas (évite d'enregistrer un plan vide)
+    if (ok && plan.url0) { try { PLAN_SYNC[id] = {sig: sigOf(flattenPlan(plan)), url: plan.url0}; } catch (e) { plan._ready = false; } }
   };
-  img.src = plan.annotatedSrc || plan.imgSrc;
+  img.onerror = function() { plan._ready = false; notif("Plan inaccessible : vérifiez la connexion"); };
+  img.src = srcUrl;
 }
 
 function attachCanvasEvents(canvas, plan) {
@@ -2453,49 +2563,46 @@ function supprimerPlan(id) {
   renderPlans(); as();
 }
 
+function flattenPlan(p) {
+  // Fusionne le canvas (avec dessins) et les textes dépla\u00e7ables en une image
+  var canvas = document.getElementById("canvas_"+p.id);
+  var tmp = document.createElement("canvas");
+  tmp.width = canvas.width;
+  tmp.height = canvas.height;
+  var ctx = tmp.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
+  if (planTexts[p.id] && planTexts[p.id].length) {
+    planTexts[p.id].forEach(function(t) {
+      var tx = (t.x/100) * canvas.width;
+      var ty = (t.y/100) * canvas.height;
+      ctx.font = "bold " + t.size + "px Arial";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.strokeStyle = "rgba(255,255,255,0.85)";
+      ctx.lineWidth = t.size/3;
+      ctx.strokeText(t.txt, tx, ty);
+      ctx.fillStyle = t.color;
+      ctx.fillText(t.txt, tx, ty);
+    });
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+  }
+  return tmp.toDataURL("image/png");
+}
 function collectPlans() {
-  // Fusionner canvas (avec dessins) + textes déplaçables
   return plansData.map(function(p) {
-    var canvas = document.getElementById("canvas_"+p.id);
-    if (!canvas) return {id:p.id, title:p.title, src:p.annotatedSrc||p.imgSrc};
-
-    // Créer un canvas temporaire pour fusionner canvas annoté + textes
-    var tmp = document.createElement("canvas");
-    tmp.width = canvas.width;
-    tmp.height = canvas.height;
-    var ctx = tmp.getContext("2d");
-
-    // 1. Dessiner le canvas annoté (déjà chargé en mémoire)
-    ctx.drawImage(canvas, 0, 0);
-
-    // 2. Ajouter les textes déplaçables par-dessus
-    if (planTexts[p.id] && planTexts[p.id].length) {
-      planTexts[p.id].forEach(function(t) {
-        var tx = (t.x/100) * canvas.width;
-        var ty = (t.y/100) * canvas.height;
-        ctx.font = "bold " + t.size + "px Arial";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        // Contour blanc pour lisibilité
-        ctx.strokeStyle = "rgba(255,255,255,0.85)";
-        ctx.lineWidth = t.size/3;
-        ctx.strokeText(t.txt, tx, ty);
-        // Texte coloré
-        ctx.fillStyle = t.color;
-        ctx.fillText(t.txt, tx, ty);
-      });
-      ctx.textAlign = "left";
-      ctx.textBaseline = "alphabetic";
-    }
-
-    return {id:p.id, title:p.title, src:tmp.toDataURL("image/png")};
+    var fallback = p.url0 || p.annotatedSrc || p.imgSrc;
+    if (!p._ready) return {id:p.id, title:p.title, src:fallback};
+    try { return {id:p.id, title:p.title, src:flattenPlan(p)}; }
+    catch (e) { return {id:p.id, title:p.title, src:fallback}; }
   });
 }
 
 function loadPlans(plans) {
   plansData = (plans||[]).map(function(p){
+    var s = p.src || p.url || "";
     planTexts[p.id] = p.texts || [];
-    return {id:p.id, title:p.title, imgSrc:p.src, annotatedSrc:p.src, _history:[p.src]};
+    return {id:p.id, title:p.title, imgSrc:s, annotatedSrc:s, _history:[s], url0:(p.url || (s.indexOf("http") === 0 ? s : null)), _ready:false};
   });
   renderPlans();
   setTimeout(function(){
